@@ -10,6 +10,8 @@ python3 app.py
 
 ブラウザで http://localhost:8000/ を開きます。データは起動時に `kaikei.db`（SQLite）へ自動生成されます。
 
+ウェブ公開（PythonAnywhere 無料枠）の手順は [DEPLOY.md](DEPLOY.md) を参照してください。
+
 ## 機能
 
 - 取引の登録・一覧・削除（勘定科目は青色申告の標準科目）

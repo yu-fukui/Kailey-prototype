@@ -1,15 +1,24 @@
 """会計システム試作 v1 — エントリポイント（http.server + sqlite3、標準ライブラリのみ）。
 
-起動: python3 app.py  →  http://localhost:8000/
+起動: python3 app.py [ポート]  →  http://localhost:8000/
+  - ポート: コマンドライン引数 > 環境変数 PORT > 8000（PORT 設定時は 0.0.0.0 で待ち受け）
+  - 環境変数 KAIKEI_PASSWORD を設定するとパスワード保護（ログイン必須）が有効になる
+WSGI: wsgi_application(environ, start_response)（wsgi.py から利用）
 """
 import csv
 import email.parser
 import email.policy
+import hashlib
+import hmac
 import html
 import io
+import os
 import re
 import sys
+import threading
+import traceback
 from datetime import date, datetime
+from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlparse
 
@@ -72,6 +81,8 @@ def page(title, body, current="/"):
     links = "".join(
         f'<a href="{href}"{cur if href == current else ""}>{label}</a>'
         for href, label in NAV)
+    if auth_enabled():
+        links += '<a href="/logout">ログアウト</a>'
     return f"""<!DOCTYPE html>
 <html lang="ja"><head><meta charset="utf-8"><title>{e(title)} | 会計試作v1</title>
 <style>{STYLE}</style></head>
@@ -387,125 +398,294 @@ def view_billing(q):
     return page("請求試算", body, "/billing")
 
 
-# ================================================================ ハンドラ
+# ================================================================ 認証
+
+SESSION_COOKIE = "kaikei_session"
+SESSION_KEY = b"kaikei-proto-session"
+SESSION_MAX_AGE = 2592000  # 30日
+
+
+def get_password():
+    """パスワードをリクエストごとに環境変数 KAIKEI_PASSWORD から読む（未設定・空なら ""）。"""
+    return os.environ.get("KAIKEI_PASSWORD", "")
+
+
+def auth_enabled():
+    return bool(get_password())
+
+
+def session_token(password):
+    """パスワードから決定的にセッショントークンを生成する（HMAC-SHA256）。"""
+    return hmac.new(SESSION_KEY, password.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def get_cookie(headers, name):
+    """Cookie ヘッダから指定名の値を取り出す（headers のキーは小文字）。"""
+    for part in (headers.get("cookie") or "").split(";"):
+        k, sep, v = part.strip().partition("=")
+        if sep and k == name:
+            return v.strip().strip('"')
+    return None
+
+
+def is_logged_in(headers, password):
+    token = get_cookie(headers, SESSION_COOKIE)
+    if not token:
+        return False
+    return hmac.compare_digest(token.encode("utf-8", "replace"), session_token(password).encode("utf-8"))
+
+
+def session_cookie_header(value, max_age, secure):
+    cookie = f"{SESSION_COOKIE}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}"
+    if secure:
+        cookie += "; Secure"
+    return ("Set-Cookie", cookie)
+
+
+def view_login(error=None):
+    err = f'<div class="err">{e(error)}</div>' if error else ""
+    return f"""<!DOCTYPE html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ログイン | 会計試作v1</title>
+<style>{STYLE}</style></head>
+<body><header><h1>会計システム試作 v1</h1></header>
+<main><h2>ログイン</h2>{err}
+<form method="post" action="/login" class="box">
+<div class="row"><label>パスワード</label><input type="password" name="password" required autofocus autocomplete="current-password"></div>
+<div class="row"><button>ログイン</button></div>
+</form></main></body></html>"""
+
+
+# ================================================================ ディスパッチ（http.server / WSGI 共通）
+
+GET_ROUTES = {"/": view_index, "/new": view_new, "/import": view_import,
+              "/report": view_report, "/claims": view_claims, "/billing": view_billing}
+
+
+def html_response(content, status=200, extra_headers=()):
+    data = content.encode("utf-8")
+    headers = [("Content-Type", "text/html; charset=utf-8"), ("Content-Length", str(len(data)))]
+    headers.extend(extra_headers)
+    return status, headers, data
+
+
+def redirect_response(location, extra_headers=()):
+    headers = [("Location", location), ("Content-Length", "0")]
+    headers.extend(extra_headers)
+    return 303, headers, b""
+
+
+def form_dict(body):
+    qs = parse_qs(body.decode("utf-8"), keep_blank_values=True)
+    return {k: v[0] for k, v in qs.items()}
+
+
+def check_body_size(headers):
+    length = int(headers.get("content-length") or 0)
+    if length > MAX_BODY:
+        raise ValueError("アップロードサイズが大きすぎます（上限5MB）")
+
+
+def dispatch(method, path, query_string, headers, body, secure_cookie=False):
+    """1リクエストを処理して (status:int, headers:list[tuple], body:bytes) を返す。
+
+    headers: リクエストヘッダの dict（キーの大文字小文字は問わない）
+    body: リクエストボディ（bytes）
+    secure_cookie: True ならログイン時の Set-Cookie に Secure 属性を付ける（HTTPS 経由時）
+    """
+    method = (method or "GET").upper()
+    h = {str(k).lower(): v for k, v in (headers or {}).items()}
+    try:
+        return _dispatch(method, path or "/", query_string or "", h, body or b"", secure_cookie)
+    except Exception as ex:  # 想定外エラーでもサーバは落とさない（GET/POST 共通）
+        print(f"{method} {path} failed: {ex!r}", file=sys.stderr)
+        traceback.print_exc()
+        return html_response(page("エラー", f'<div class="err">{e(ex)}</div>'), 500)
+
+
+def _dispatch(method, path, query_string, h, body, secure_cookie):
+    password = get_password()
+
+    # ---- ログイン / ログアウト（認証チェックの対象外）
+    if path == "/login":
+        if not password:
+            return redirect_response("/")
+        if method == "POST":
+            check_body_size(h)
+            submitted = form_dict(body).get("password", "")
+            if hmac.compare_digest(submitted.encode("utf-8"), password.encode("utf-8")):
+                cookie = session_cookie_header(session_token(password), SESSION_MAX_AGE, secure_cookie)
+                return redirect_response("/", [cookie])
+            return html_response(view_login("パスワードが違います"), 401)
+        return html_response(view_login())
+    if path == "/logout":
+        return redirect_response("/login", [session_cookie_header("", 0, secure_cookie)])
+
+    # ---- 認証チェック（KAIKEI_PASSWORD 設定時のみ）
+    if password and not is_logged_in(h, password):
+        return redirect_response("/login")
+
+    if method == "GET":
+        q = {k: v[0] for k, v in parse_qs(query_string).items()}
+        view = GET_ROUTES.get(path)
+        if view is None:
+            return html_response(page("ページが見つかりません", '<p><a href="/">取引一覧へ戻る</a></p>'), 404)
+        return html_response(view(q))
+    if method == "POST":
+        check_body_size(h)
+        return handle_post(path, h, body)
+    return html_response(page("許可されていないメソッドです", ""), 405)
+
+
+def handle_post(path, h, body):
+    if path == "/new":
+        return post_new(form_dict(body))
+    if path == "/delete":
+        f = form_dict(body)
+        db.delete_transaction(f["id"])
+        m = f.get("month", "")
+        return redirect_response("/?" + (f"month={quote(m)}&" if valid_month(m) else "") + "msg=" + quote("削除しました"))
+    if path == "/import":
+        return post_import(h.get("content-type", ""), body)
+    if path == "/claims":
+        f = form_dict(body)
+        try:
+            db.add_claim(f.get("applicant", ""), f.get("date", ""), f.get("amount", ""), f.get("description", "").strip())
+            return redirect_response("/claims?msg=" + quote("申請を登録しました"))
+        except ValueError as ex:
+            return redirect_response("/claims?err=" + quote(f"申請できません: {ex}"))
+    if path == "/claims/approve":
+        f = form_dict(body)
+        try:
+            db.approve_claim(f.get("id", "0"), f.get("approver", ""))
+            return redirect_response("/claims?msg=" + quote("承認しました"))
+        except ValueError as ex:
+            return redirect_response("/claims?err=" + quote(f"承認できません: {ex}"))
+    return html_response(page("ページが見つかりません", ""), 404)
+
+
+def post_new(f):
+    kind = f.get("kind", "")
+    account = f.get("account", "")
+    error = None
+    if kind == "income" and account not in db.INCOME_ACCOUNTS:
+        error = "収入には収入科目（売上高）を選んでください"
+    elif kind == "expense" and account not in db.EXPENSE_ACCOUNTS:
+        error = "支出には経費科目を選んでください"
+    else:
+        try:
+            db.add_transaction(f.get("date", ""), kind, f.get("amount", ""), account, f.get("memo", "").strip())
+        except ValueError as ex:
+            error = f"入力エラー: {ex}"
+    if error:
+        return html_response(view_new({}, f, error), 400)
+    return redirect_response("/?month=" + f["date"][:7] + "&msg=" + quote("登録しました"))
+
+
+def post_import(ctype, body):
+    if not ctype.startswith("multipart/form-data"):
+        return html_response(view_import({}, error="multipart/form-data で送信してください"), 400)
+    try:
+        fields = parse_multipart(ctype, body)
+        if "file" not in fields or not fields["file"][1]:
+            raise ValueError("ファイルが選択されていません")
+        result = import_csv(fields["file"][1])
+    except ValueError as ex:
+        return html_response(view_import({}, error=str(ex)), 400)
+    return html_response(view_import({}, result=result))
+
+
+# ================================================================ http.server アダプタ
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "KaikeiProto/1.0"
 
-    # ---- 共通
-    def send_html(self, content, status=200):
-        data = content.encode("utf-8")
+    def _handle(self, method):
+        url = urlparse(self.path)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0  # 不正値は dispatch 側の検査でエラーになる
+        if 0 < length <= MAX_BODY:
+            body = self.rfile.read(length)
+        else:
+            body = b""
+            if length > MAX_BODY:
+                self.close_connection = True  # 未読のボディが残るので接続を閉じる
+        status, headers, data = dispatch(method, url.path, url.query, dict(self.headers.items()),
+                                         body, secure_cookie=False)
         self.send_response(status)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(data)))
+        for k, v in headers:
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(data)
 
-    def redirect(self, location):
-        self.send_response(303)
-        self.send_header("Location", location)
-        self.send_header("Content-Length", "0")
-        self.end_headers()
-
-    def read_body(self):
-        length = int(self.headers.get("Content-Length") or 0)
-        if length > MAX_BODY:
-            raise ValueError("アップロードサイズが大きすぎます（上限5MB）")
-        return self.rfile.read(length)
-
-    def read_form(self):
-        qs = parse_qs(self.read_body().decode("utf-8"), keep_blank_values=True)
-        return {k: v[0] for k, v in qs.items()}
-
-    @staticmethod
-    def query_dict(url):
-        return {k: v[0] for k, v in parse_qs(url.query).items()}
-
-    # ---- GET
     def do_GET(self):
-        url = urlparse(self.path)
-        q = self.query_dict(url)
-        routes = {"/": view_index, "/new": view_new, "/import": view_import,
-                  "/report": view_report, "/claims": view_claims, "/billing": view_billing}
-        view = routes.get(url.path)
-        if view is None:
-            self.send_html(page("ページが見つかりません", '<p><a href="/">取引一覧へ戻る</a></p>'), 404)
-            return
-        self.send_html(view(q))
+        self._handle("GET")
 
-    # ---- POST
     def do_POST(self):
-        path = urlparse(self.path).path
-        try:
-            if path == "/new":
-                self.post_new()
-            elif path == "/delete":
-                f = self.read_form()
-                db.delete_transaction(f["id"])
-                m = f.get("month", "")
-                self.redirect("/?" + (f"month={quote(m)}&" if valid_month(m) else "") + "msg=" + quote("削除しました"))
-            elif path == "/import":
-                self.post_import()
-            elif path == "/claims":
-                f = self.read_form()
-                try:
-                    db.add_claim(f.get("applicant", ""), f.get("date", ""), f.get("amount", ""), f.get("description", "").strip())
-                    self.redirect("/claims?msg=" + quote("申請を登録しました"))
-                except ValueError as ex:
-                    self.redirect("/claims?err=" + quote(f"申請できません: {ex}"))
-            elif path == "/claims/approve":
-                f = self.read_form()
-                try:
-                    db.approve_claim(f.get("id", "0"), f.get("approver", ""))
-                    self.redirect("/claims?msg=" + quote("承認しました"))
-                except ValueError as ex:
-                    self.redirect("/claims?err=" + quote(f"承認できません: {ex}"))
-            else:
-                self.send_html(page("ページが見つかりません", ""), 404)
-        except Exception as ex:  # 想定外エラーでもサーバは落とさない
-            self.log_error("POST %s failed: %r", path, ex)
-            self.send_html(page("エラー", f'<div class="err">{e(ex)}</div>'), 500)
+        self._handle("POST")
 
-    def post_new(self):
-        f = self.read_form()
-        kind = f.get("kind", "")
-        account = f.get("account", "")
-        error = None
-        if kind == "income" and account not in db.INCOME_ACCOUNTS:
-            error = "収入には収入科目（売上高）を選んでください"
-        elif kind == "expense" and account not in db.EXPENSE_ACCOUNTS:
-            error = "支出には経費科目を選んでください"
-        else:
-            try:
-                db.add_transaction(f.get("date", ""), kind, f.get("amount", ""), account, f.get("memo", "").strip())
-            except ValueError as ex:
-                error = f"入力エラー: {ex}"
-        if error:
-            self.send_html(view_new({}, f, error), 400)
-        else:
-            self.redirect("/?month=" + f["date"][:7] + "&msg=" + quote("登録しました"))
 
-    def post_import(self):
-        ctype = self.headers.get("Content-Type", "")
-        if not ctype.startswith("multipart/form-data"):
-            self.send_html(view_import({}, error="multipart/form-data で送信してください"), 400)
-            return
-        try:
-            fields = parse_multipart(ctype, self.read_body())
-            if "file" not in fields or not fields["file"][1]:
-                raise ValueError("ファイルが選択されていません")
-            result = import_csv(fields["file"][1])
-        except ValueError as ex:
-            self.send_html(view_import({}, error=str(ex)), 400)
-            return
-        self.send_html(view_import({}, result=result))
+# ================================================================ WSGI アダプタ
+
+_db_ready = False
+_db_lock = threading.Lock()
+
+
+def _ensure_db():
+    global _db_ready
+    if not _db_ready:
+        with _db_lock:
+            if not _db_ready:
+                db.init_db()
+                _db_ready = True
+
+
+def wsgi_application(environ, start_response):
+    _ensure_db()
+    headers = {}
+    for key, value in environ.items():
+        if key.startswith("HTTP_"):
+            headers[key[5:].replace("_", "-").title()] = value
+    if environ.get("CONTENT_TYPE"):
+        headers["Content-Type"] = environ["CONTENT_TYPE"]
+    if environ.get("CONTENT_LENGTH"):
+        headers["Content-Length"] = environ["CONTENT_LENGTH"]
+    try:
+        length = int(environ.get("CONTENT_LENGTH") or 0)
+    except ValueError:
+        length = 0  # 不正値は dispatch 側の検査でエラーになる
+    body = environ["wsgi.input"].read(length) if 0 < length <= MAX_BODY else b""
+
+    forwarded = (environ.get("HTTP_X_FORWARDED_PROTO") or "").split(",")[0].strip().lower()
+    secure = environ.get("wsgi.url_scheme") == "https" or forwarded == "https"
+
+    status, resp_headers, data = dispatch(environ.get("REQUEST_METHOD", "GET"),
+                                          environ.get("PATH_INFO") or "/",
+                                          environ.get("QUERY_STRING", ""),
+                                          headers, body, secure_cookie=secure)
+    try:
+        reason = HTTPStatus(status).phrase
+    except ValueError:
+        reason = ""
+    start_response(f"{status} {reason}".strip(), resp_headers)
+    return [data]
 
 
 def main():
     db.init_db()
-    port = int(sys.argv[1]) if len(sys.argv) > 1 else PORT
-    httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    print(f"会計システム試作 v1: http://localhost:{port}/  （Ctrl+C で停止）")
+    env_port = os.environ.get("PORT", "")
+    if len(sys.argv) > 1:
+        port = int(sys.argv[1])
+    elif env_port:
+        port = int(env_port)
+    else:
+        port = PORT
+    host = "0.0.0.0" if env_port else "127.0.0.1"
+    httpd = ThreadingHTTPServer((host, port), Handler)
+    print(f"会計システム試作 v1: http://localhost:{port}/  （{host} で待ち受け、Ctrl+C で停止）")
+    print("パスワード保護: " + ("有効（KAIKEI_PASSWORD 設定済み）" if auth_enabled() else "無効（KAIKEI_PASSWORD 未設定）"))
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
